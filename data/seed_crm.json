@@ -1,0 +1,12 @@
+{
+  "contacts": [
+    {"id": "C-1", "name": "Maria Delgado", "company": "Acme Corp", "email": "maria@acmecorp.example", "phone": "555-0101"},
+    {"id": "C-2", "name": "Tom Reyes", "company": "Blue Harbor Logistics", "email": "tom@blueharbor.example", "phone": "555-0102"},
+    {"id": "C-3", "name": "Priya Nair", "company": "Fenwick Health", "email": "priya@fenwickhealth.example", "phone": "555-0103"}
+  ],
+  "deals": [
+    {"id": "D-1", "name": "Website Redesign", "company": "Acme Corp", "stage": "Negotiation", "amount": 18400.0, "expected_close": "2026-10-15"},
+    {"id": "D-2", "name": "Fleet Tracking Rollout", "company": "Blue Harbor Logistics", "stage": "Proposal", "amount": 42000.0, "expected_close": "2026-11-30"},
+    {"id": "D-3", "name": "Patient Portal Support", "company": "Fenwick Health", "stage": "Closed Won", "amount": 9600.0, "expected_close": "2026-08-01"}
+  ]
+}
