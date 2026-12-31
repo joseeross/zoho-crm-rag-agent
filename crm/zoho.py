@@ -87,7 +87,8 @@ class ZohoCRMClient(CRMClient):
 
     def _request(
         self, path: str, payload: dict[str, Any], write: bool = False
-    ) -> dict[str, Any]:
+    ) -> Optional[dict[str, Any]]:
+        """The response body, or None for HTTP 204 (no content)."""
         for attempt in range(2):
             if time.monotonic() >= self._expires_at:
                 self._refresh()
@@ -99,7 +100,7 @@ class ZohoCRMClient(CRMClient):
                     headers={"Authorization": f"Zoho-oauthtoken {self._access_token}"},
                 )
                 if resp.status_code == 204:
-                    return {}
+                    return None
                 body = self._json(resp)
                 if resp.status_code >= 500:
                     raise CRMError(f"Zoho error {resp.status_code}")
@@ -107,10 +108,11 @@ class ZohoCRMClient(CRMClient):
                 if write:
                     raise _write_unknown(str(exc)) from exc
                 raise
-            if body.get("code") == "INVALID_TOKEN" and attempt == 0:
+            code = body.get("code")
+            if resp.status_code == 401 and code == "INVALID_TOKEN" and attempt == 0:
                 self._expires_at = 0.0  # revoked early: refresh and retry once
                 continue
-            if write and not resp.ok and not ("data" in body or "code" in body):
+            if write and not resp.ok and "data" not in body and not _is_error_code(code):
                 raise _write_unknown(f"Zoho error {resp.status_code}")
             if not resp.ok and "data" not in body:
                 raise CRMError(
@@ -140,16 +142,20 @@ class ZohoCRMClient(CRMClient):
     def _query(self, select_query: str) -> list[dict[str, Any]]:
         """All matching rows. Raises rather than return a partial result.
 
-        `select_query` needs an `order by` so that pages do not overlap.
+        `select_query` needs an `order by` ending in `id`, so that the order
+        is the same for every page.
         """
         rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
         for page in range(MAX_PAGES):
             body = self._request(
                 "coql",
                 {"select_query": f"{select_query} limit {page * PAGE_SIZE}, {PAGE_SIZE}"},
             )
-            if not body:  # 204: nothing (more) matches
+            if body is None and not rows:  # nothing matches
                 return rows
+            if body is None:  # but the previous page said there was more
+                raise CRMError("Zoho records changed while they were being read. Try again.")
             data, info = body.get("data"), body.get("info")
             more = info.get("more_records") if isinstance(info, dict) else None
             if (
@@ -158,6 +164,10 @@ class ZohoCRMClient(CRMClient):
                 or not isinstance(more, bool)
             ):
                 raise CRMError("Zoho returned an incomplete response, so results may be missing")
+            ids = [str(r["id"]) for r in data]
+            if len(set(ids)) < len(ids) or not seen.isdisjoint(ids):
+                raise CRMError("Zoho records changed while they were being read. Try again.")
+            seen.update(ids)
             rows += data
             if not more:
                 return rows
@@ -188,7 +198,7 @@ class ZohoCRMClient(CRMClient):
         rows = self._query(
             "select Deal_Name, Stage, Amount, Closing_Date, Account_Name.Account_Name "
             f"from Deals where Account_Name.Account_Name like '%{fragment}%' "
-            "order by Modified_Time desc"
+            "order by Modified_Time desc, id desc"
         )
         return [
             Deal(
@@ -274,19 +284,24 @@ class ZohoCRMClient(CRMClient):
             },
             write=True,
         )
-        data = body.get("data")
+        data = body.get("data") if body else None
         result = data[0] if isinstance(data, list) and len(data) == 1 else None
         if isinstance(result, dict):
             details = result.get("details")
             lead_id = details.get("id") if isinstance(details, dict) else None
             if result.get("code") == "SUCCESS" and lead_id:
                 return str(lead_id)
-            if result.get("status") == "error":
+            if result.get("status") == "error" and _is_error_code(result.get("code")):
                 raise CRMError(
-                    f"Zoho did not create the lead: {result.get('code', 'unknown')} "
+                    f"Zoho did not create the lead: {result['code']} "
                     f"{result.get('message', '')}".strip()
                 )
         raise _write_unknown("Zoho sent an unclear response")
+
+
+def _is_error_code(code: Any) -> bool:
+    """Whether `code` looks like a Zoho error code, e.g. INVALID_DATA."""
+    return isinstance(code, str) and code != "SUCCESS" and bool(re.fullmatch(r"[A-Z][A-Z_]+", code))
 
 
 def _write_unknown(reason: str) -> CRMWriteUnknown:

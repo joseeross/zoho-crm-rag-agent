@@ -79,9 +79,21 @@ class ZohoClientTests(unittest.TestCase):
         with self.assertRaisesRegex(CRMError, "more specific"):
             self.client.search_contacts("ruiz")
 
+    def test_inconsistent_pages_are_rejected(self):
+        first = rows_found({"id": "1"}, more=True)
+        for second in (rows_found({"id": "1"}), response(None, 204)):
+            with self.subTest(status=second.status_code):
+                self.client = ZohoCRMClient("id", "sec", "ref")
+                self.http.reset_mock()
+                self.replies(response(TOKEN), first, second)
+                with self.assertRaisesRegex(CRMError, "changed while"):
+                    self.client.find_deals("acme")
+        self.assertIn("order by Modified_Time desc, id desc", self.sent(1)["select_query"])
+
     def test_incomplete_query_responses_are_rejected(self):
         row = {"id": "1"}
         for body in (
+            {},
             {"data": [row]},
             {"data": [row], "info": {}},
             {"data": [row], "info": {"more_records": None}},
@@ -132,6 +144,11 @@ class ZohoClientTests(unittest.TestCase):
             response({"data": ["x"]}),
             response({"data": [{"code": "SUCCESS"}]}),
             response({"message": "?"}, 400),
+            response({"code": None}, 400),
+            response({"code": ""}, 400),
+            response({"code": "SUCCESS"}, 400),
+            response({"data": [{"status": "error"}]}, 400),
+            response({"data": [{"status": "error", "code": 7}]}, 400),
         ):
             with self.subTest(reply=getattr(reply, "content", reply)):
                 self.client = ZohoCRMClient("id", "sec", "ref")
