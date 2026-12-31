@@ -19,7 +19,8 @@ definitions).
   refresh tokens, COQL queries). Environment variables pick which one runs.
 - **Safe tool dispatch**: tool input is validated, bad calls go back to
   Claude as errors it can correct, and leads that match an existing contact
-  are not recreated. Creating a lead in a real Zoho account asks first.
+  are not recreated. Creating a lead in a real Zoho account asks first,
+  with Zoho automations and cadences switched off for that record.
 
 ## Status
 
@@ -73,8 +74,18 @@ precedence over this default policy.
 | `ZOHO_CLIENT_SECRET` | from the API console |
 | `ZOHO_REFRESH_TOKEN` | from step 2 |
 | `ZOHO_ACCOUNTS_URL` | only outside the US, e.g. `https://accounts.zoho.eu` |
+| `KNOWLEDGE_DIR` | optional: a folder of your own policy `.md` files |
 
-Start with a test account: the agent can create real leads.
+The policies in `data/knowledge/` are fictional and are not used with a real
+account. Start with a test account: the agent can create real leads.
+
+### Data sent to Anthropic
+
+In live mode, your questions, matching policy text and the results of CRM
+lookups go to Anthropic's API. Lookups send names, companies and deal details;
+emails and phone numbers are sent only when a question needs them, or when you
+type them yourself. Check that this fits your privacy obligations before using
+real customer data.
 
 ## Layout
 
@@ -88,7 +99,7 @@ crm/
   client.py       CRMClient interface, MockCRMClient, client selection
   zoho.py         ZohoCRMClient: OAuth, COQL reads, lead creation
 data/
-  knowledge/      CRM policy/FAQ documents used for retrieval
+  knowledge/      fictional sample policies used for retrieval
   seed_crm.json   sample contacts/deals for the mock client
 tests/
   test_cli.py     live loop (faked API), API errors, offline mode

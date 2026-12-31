@@ -20,6 +20,21 @@ class ClaudeAPIError(RuntimeError):
     """A failed API call, with a message fit to show the user."""
 
 
+def _is_valid(body: Any) -> bool:
+    """Whether the response has the parts the agent loop reads."""
+    if not isinstance(body, dict) or not isinstance(body.get("content"), list):
+        return False
+    required = {"text": {"text": str}, "tool_use": {"id": str, "name": str, "input": dict}}
+    for block in body["content"]:
+        if not isinstance(block, dict) or not isinstance(block.get("type"), str):
+            return False
+        fields = required.get(block["type"], {})
+        if not all(isinstance(block.get(f), kind) for f, kind in fields.items()):
+            return False
+    has_tool_call = any(b["type"] == "tool_use" for b in body["content"])
+    return has_tool_call or body.get("stop_reason") != "tool_use"
+
+
 class ClaudeClient:
     def __init__(self, api_key: str | None = None):
         self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
@@ -58,14 +73,23 @@ class ClaudeClient:
                     "tools": tools,
                 },
                 timeout=120,
+                allow_redirects=False,  # would resend the API key elsewhere
             )
         except requests.RequestException as exc:
             raise ClaudeAPIError(f"Could not reach the Claude API: {exc}") from exc
 
+        if 300 <= resp.status_code < 400:
+            raise ClaudeAPIError("The Claude API sent an unexpected redirect, which was not followed")
         if not resp.ok:
             try:
                 detail = resp.json()["error"]["message"]
             except (ValueError, KeyError, TypeError):
                 detail = resp.text[:200]
             raise ClaudeAPIError(f"Claude API error {resp.status_code}: {detail}")
-        return resp.json()
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise ClaudeAPIError("The Claude API returned an unreadable response") from exc
+        if not _is_valid(body):
+            raise ClaudeAPIError("The Claude API returned an unexpected response")
+        return body

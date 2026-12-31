@@ -6,9 +6,10 @@ from unittest import mock
 import requests
 
 from agent.claude_client import ClaudeAPIError, ClaudeClient
-from agent.cli import run_live_turn, run_offline_turn
+from agent.cli import main, run_live_turn, run_offline_turn
 from agent.rag import Retriever
 from agent.tools import dispatch
+from crm.client import CRMWriteUnknown, MockCRMClient
 
 KNOWLEDGE_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "knowledge")
 
@@ -22,11 +23,30 @@ class FakeClient:
 
     def messages_create(self, **kwargs):
         self.calls.append(copy.deepcopy(kwargs))
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 def text(value):
     return {"stop_reason": "end_turn", "content": [{"type": "text", "text": value}]}
+
+
+def leads(*names):
+    """Claude asking to create several leads at once."""
+    return {
+        "stop_reason": "tool_use",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": name,
+                "name": "create_lead",
+                "input": {"name": name, "company": name, "email": f"{name}@{name}.example"},
+            }
+            for name in names
+        ],
+    }
 
 
 def tool_use(name, tool_input):
@@ -65,6 +85,75 @@ class LiveTurnTests(unittest.TestCase):
         self.assertIn("declined", client.calls[1]["messages"][-1]["content"][0]["content"])
         self.assertEqual(dispatch("search_contacts", {"query": "Zed"})["contacts"], [])
 
+    def test_writes_survive_a_failed_turn(self):
+        lead = {"name": "Ivy Moss", "company": "Moss", "email": "ivy@moss.example"}
+        refusal = {"stop_reason": "refusal", "content": []}
+        for failure in (ClaudeAPIError("down"), refusal):
+            with self.subTest(failure=failure), mock.patch("agent.tools._crm", MockCRMClient()):
+                history = []
+                client = FakeClient(tool_use("create_lead", lead), failure, text("yes"))
+                reply = run_live_turn(client, self.retriever, "add Ivy", history)
+                self.assertIn("Created lead LEAD-", reply)
+                run_live_turn(client, self.retriever, "did it work?", history)
+                self.assertIn("Created lead LEAD-", client.calls[2]["messages"][1]["content"])
+
+    def test_unconfirmed_write_is_reported(self):
+        lead = {"name": "Ivy Moss", "company": "Moss", "email": "ivy@moss.example"}
+        crm = MockCRMClient()
+        crm.create_lead = mock.Mock(side_effect=CRMWriteUnknown("Timed out"))
+        with mock.patch("agent.tools._crm", crm):
+            client = FakeClient(tool_use("create_lead", lead), ClaudeAPIError("down"))
+            self.assertIn("not confirmed", run_live_turn(client, self.retriever, "add Ivy", []))
+
+    def test_writes_are_shown_whatever_claude_says(self):
+        with mock.patch("agent.tools._crm", MockCRMClient()):
+            client = FakeClient(leads("ivy"), text("No lead was created."))
+            self.assertIn("Created lead LEAD-", run_live_turn(client, self.retriever, "add"))
+
+        crm = MockCRMClient()
+        crm.create_lead = mock.Mock(side_effect=CRMWriteUnknown("Timed out"))
+        with mock.patch("agent.tools._crm", crm):
+            client = FakeClient(leads("ivy"), text("All done!"))
+            self.assertIn("not confirmed", run_live_turn(client, self.retriever, "add"))
+
+    def test_no_more_writes_after_an_uncertain_one(self):
+        crm = MockCRMClient()
+        crm.create_lead = mock.Mock(side_effect=CRMWriteUnknown("Timed out"))
+        confirm = mock.Mock(return_value=True)
+        with mock.patch("agent.tools._crm", crm):
+            client = FakeClient(leads("ivy", "bo"), leads("ivy"), text("ok"))
+            run_live_turn(client, self.retriever, "add", confirm=confirm)
+        self.assertEqual(crm.create_lead.call_count, 1)
+        self.assertEqual(confirm.call_count, 1)
+
+    def test_writes_survive_interruptions_and_unexpected_errors(self):
+        for confirm, after in [
+            (mock.Mock(side_effect=[True, EOFError]), None),
+            (mock.Mock(side_effect=[True, KeyboardInterrupt]), None),
+            (mock.Mock(return_value=True), KeyError("type")),
+        ]:
+            with self.subTest(after=after), mock.patch("agent.tools._crm", MockCRMClient()):
+                history = []
+                client = FakeClient(leads("ivy", "bo"), after)
+                reply = run_live_turn(client, self.retriever, "add", history, confirm)
+                self.assertIn("for ivy.", reply)
+                self.assertIn("for ivy.", history[-1]["content"])
+
+    def test_interrupted_write_is_reported(self):
+        crm = MockCRMClient()
+        crm.create_lead = mock.Mock(side_effect=KeyboardInterrupt)
+        history = []
+        with mock.patch("agent.tools._crm", crm):
+            reply = run_live_turn(FakeClient(leads("ivy")), self.retriever, "add", history)
+        self.assertIn("not confirmed", reply)
+        self.assertIn("not confirmed", history[-1]["content"])
+
+    def test_failure_without_writes_leaves_history_untouched(self):
+        history = []
+        with self.assertRaises(ClaudeAPIError):
+            run_live_turn(FakeClient(ClaudeAPIError("down")), self.retriever, "hi", history)
+        self.assertEqual(history, [])
+
     def test_history_carries_over_and_system_prompt_is_stable(self):
         client = FakeClient(text("one"), text("two"))
         history = []
@@ -90,6 +179,15 @@ class ClaudeClientTests(unittest.TestCase):
             with self.assertRaises(ClaudeAPIError):
                 self.call()
 
+    def test_redirects_are_not_followed(self):
+        resp = requests.Response()
+        resp.status_code = 307
+        resp._content = b"{}"
+        with mock.patch("requests.post", return_value=resp) as post:
+            with self.assertRaisesRegex(ClaudeAPIError, "redirect"):
+                self.call()
+        self.assertIs(post.call_args.kwargs["allow_redirects"], False)
+
     def test_api_error_message_is_surfaced(self):
         resp = requests.Response()
         resp.status_code = 404
@@ -97,6 +195,41 @@ class ClaudeClientTests(unittest.TestCase):
         with mock.patch("requests.post", return_value=resp):
             with self.assertRaisesRegex(ClaudeAPIError, "model: not found"):
                 self.call()
+
+
+    def test_unreadable_success_response_is_wrapped(self):
+        for body in (
+            b"<html>",
+            b"[]",
+            b"{}",
+            b'{"content": ["x"]}',
+            b'{"content": [{"type": "text"}]}',
+            b'{"content": [{"type": "tool_use", "id": "1", "name": "n"}]}',
+            b'{"content": [], "stop_reason": "tool_use"}',
+        ):
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = body
+            with self.subTest(body=body), mock.patch("requests.post", return_value=resp):
+                with self.assertRaises(ClaudeAPIError):
+                    self.call()
+
+
+class MainTests(unittest.TestCase):
+    def test_sample_policies_are_not_used_with_a_real_crm(self):
+        zoho = {k: "x" for k in ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN")}
+        for env, loads in [({}, True), (zoho, False), ({**zoho, "KNOWLEDGE_DIR": KNOWLEDGE_DIR}, True)]:
+            env = {"ANTHROPIC_API_KEY": "k", **env}
+            with (
+                self.subTest(env=sorted(env)),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("builtins.input", side_effect=["refund policy?", EOFError]),
+                mock.patch("builtins.print"),
+                mock.patch("agent.cli.use_crm"),
+                mock.patch("agent.cli.run_live_turn", return_value="ok") as turn,
+            ):
+                self.assertIsNone(main())
+                self.assertEqual(turn.call_args.args[1] is not None, loads)
 
 
 class OfflineTurnTests(unittest.TestCase):
