@@ -51,6 +51,29 @@ class ZohoClientTests(unittest.TestCase):
         self.client.find_deals("acme")
         self.assertNotIn("sec", self.http.call_args_list[0].args[1])
 
+    def test_tokens_only_go_to_zoho(self):
+        evil = {**TOKEN, "api_domain": "https://evil.example"}
+        expired = response({"code": "INVALID_TOKEN"}, 401)
+        for replies in ([response(evil)], [response(TOKEN), expired, response(evil)]):
+            with self.subTest(calls=len(replies)):
+                self.client = ZohoCRMClient("id", "sec", "ref")
+                self.http.reset_mock()
+                self.replies(*replies)
+                with self.assertRaisesRegex(CRMError, "unexpected API address"):
+                    self.client.find_deals("acme")
+                self.assertFalse(any("evil" in c.args[1] for c in self.http.call_args_list))
+        with self.assertRaisesRegex(CRMError, "ZOHO_ACCOUNTS_URL"):
+            ZohoCRMClient("id", "sec", "ref", "https://evil.example")
+
+    def test_redirects_are_not_followed(self):
+        for replies in ([response({}, 307)], [response(TOKEN), response({}, 307)]):
+            with self.subTest(calls=len(replies)):
+                self.client = ZohoCRMClient("id", "sec", "ref")
+                self.replies(*replies)
+                with self.assertRaisesRegex(CRMError, "redirect"):
+                    self.client.find_deals("acme")
+        self.assertTrue(all(c.kwargs["allow_redirects"] is False for c in self.http.call_args_list))
+
     def test_full_name_and_apostrophe_are_matched_locally(self):
         rows = [
             {"id": "1", "First_Name": "Pat", "Last_Name": "O'Brien"},
@@ -137,6 +160,7 @@ class ZohoClientTests(unittest.TestCase):
         for reply in (
             requests.ReadTimeout(),
             response({"code": "INTERNAL_ERROR"}, 500),
+            response({}, 307),
             response(None, 204),
             response({}),
             response({"data": {}}),

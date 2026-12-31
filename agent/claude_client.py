@@ -73,10 +73,13 @@ class ClaudeClient:
                     "tools": tools,
                 },
                 timeout=120,
+                allow_redirects=False,  # would resend the API key elsewhere
             )
         except requests.RequestException as exc:
             raise ClaudeAPIError(f"Could not reach the Claude API: {exc}") from exc
 
+        if 300 <= resp.status_code < 400:
+            raise ClaudeAPIError("The Claude API sent an unexpected redirect, which was not followed")
         if not resp.ok:
             try:
                 detail = resp.json()["error"]["message"]
