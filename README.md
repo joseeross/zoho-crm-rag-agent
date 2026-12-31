@@ -87,6 +87,12 @@ emails and phone numbers are sent only when a question needs them, or when you
 type them yourself. Check that this fits your privacy obligations before using
 real customer data.
 
+### Sandbox test
+
+`sandbox/` holds fictional records to import into a **test** Zoho account and a
+script that checks sign-in, lookups, paging and duplicate matching against it.
+On Windows, follow `sandbox/START-HERE.txt`.
+
 ## Layout
 
 ```
