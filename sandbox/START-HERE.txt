@@ -1,4 +1,5 @@
 ZOHO SANDBOX TEST - use a separate TEST account, never real customers.
+This kit works with US Zoho accounts (zoho.com) only.
 Keep every key and code out of Claude, ChatGPT and email.
 
 A. LOAD THE TEST DATA (in Zoho CRM)
@@ -7,6 +8,8 @@ A. LOAD THE TEST DATA (in Zoho CRM)
    2-contacts.csv  -> Contacts  (208 people)
    3-deals.csv     -> Deals     (dates are year-month-day)
    Check that Account Name is matched for contacts and deals.
+   Then create a simple workflow rule that runs when a lead is created, and
+   add one made-up lead by hand to see it work. Test 8 needs this.
 
 B. GET YOUR KEYS
    1. Anthropic API key: https://platform.claude.com
@@ -19,6 +22,7 @@ C. RUN IT
    1. Double-click start-test.bat and paste the first three keys.
    2. Now create the code in Zoho, and paste it straight away.
    3. Checks 1 to 5 run by themselves. They only read.
+      If any check fails, the kit stops and the agent does not open.
 
 D. TESTS 6, 7 AND 8 (type these when the agent opens)
    6. Add a lead: Nora Vale, Vale Studio, nora@valestudio.example
@@ -27,10 +31,18 @@ D. TESTS 6, 7 AND 8 (type these when the agent opens)
       Exactly one lead should appear, with the ID the agent shows.
       Then type: Add a lead: Nora Vale, Vale Studio, NORA@valestudio.example
       Answer y. It should refuse, because she already exists.
-   8. Open the new lead in Zoho and look at its Timeline.
-      No workflow, approval, blueprint or cadence should be listed.
-      This only proves something if the account has an automation set up
-      for new leads, so create a simple workflow rule on Leads first.
+   8. Open Nora Vale in Zoho and look at her Timeline.
+      The workflow from part A ran for your hand-made lead. It should NOT
+      have run for hers.
+
+      This proves only the kinds of automation you set up. Write down each:
+        Workflow       passed / failed / untested
+        Approval       passed / failed / untested
+        Blueprint      passed / failed / untested
+        Pathfinder     passed / failed / untested
+        Orchestration  passed / failed / untested
+        Cadence        passed / failed / untested
+      If you did not set one up, or your plan lacks it, it is UNTESTED.
 
 Send Claude the PASS/FAIL lines. They contain no keys.
 Press Ctrl-C to close the agent. When finished, delete the Self Client in Zoho.
