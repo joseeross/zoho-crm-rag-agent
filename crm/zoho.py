@@ -29,6 +29,20 @@ TIMEOUT = 30
 PAGE_SIZE = 200  # the most COQL returns per call
 MAX_PAGES = 10
 
+DEFAULT_ACCOUNTS_URL = "https://accounts.zoho.com"
+
+# Zoho's data centers: sign-in address -> API address. Keys and tokens are never
+# sent anywhere else.
+API_DOMAINS = {
+    "https://accounts.zoho.com": "https://www.zohoapis.com",
+    "https://accounts.zoho.eu": "https://www.zohoapis.eu",
+    "https://accounts.zoho.in": "https://www.zohoapis.in",
+    "https://accounts.zoho.com.au": "https://www.zohoapis.com.au",
+    "https://accounts.zoho.jp": "https://www.zohoapis.jp",
+    "https://accounts.zohocloud.ca": "https://www.zohoapis.ca",
+    "https://accounts.zoho.com.cn": "https://www.zohoapis.com.cn",
+}
+
 REQUIRED_ENV = ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN")
 
 
@@ -44,17 +58,20 @@ class ZohoCRMClient(CRMClient):
         client_id: str,
         client_secret: str,
         refresh_token: str,
-        accounts_url: str = "https://accounts.zoho.com",
+        accounts_url: str = DEFAULT_ACCOUNTS_URL,
     ):
+        accounts_url = accounts_url.rstrip("/")
+        if accounts_url not in API_DOMAINS:
+            raise CRMError(f"ZOHO_ACCOUNTS_URL must be one of: {', '.join(API_DOMAINS)}")
         self._credentials = {
             "client_id": client_id,
             "client_secret": client_secret,
             "refresh_token": refresh_token,
             "grant_type": "refresh_token",
         }
-        self._accounts_url = accounts_url.rstrip("/")
+        self._accounts_url = accounts_url
+        self._api_domain = API_DOMAINS[accounts_url]
         self._access_token = ""
-        self._api_domain = ""
         self._expires_at = 0.0
         # Emails of leads whose creation Zoho never confirmed or rejected.
         self._unconfirmed: set[str] = set()
@@ -66,7 +83,7 @@ class ZohoCRMClient(CRMClient):
             raise CRMError(f"Missing Zoho settings: {', '.join(missing)}")
         return cls(
             *(os.environ[name] for name in REQUIRED_ENV),
-            accounts_url=os.environ.get("ZOHO_ACCOUNTS_URL") or "https://accounts.zoho.com",
+            accounts_url=os.environ.get("ZOHO_ACCOUNTS_URL") or DEFAULT_ACCOUNTS_URL,
         )
 
     # --- transport ---
@@ -80,8 +97,11 @@ class ZohoCRMClient(CRMClient):
         if not body.get("access_token") or not body.get("api_domain"):
             reason = body.get("error", f"HTTP {resp.status_code}")
             raise CRMError(f"Zoho sign-in failed: {reason}")
+        if body["api_domain"] != self._api_domain:
+            raise CRMError(
+                "Zoho sign-in returned an unexpected API address, so the token was not used"
+            )
         self._access_token = body["access_token"]
-        self._api_domain = body["api_domain"].rstrip("/")
         # Refresh a minute early so a token never expires mid-request.
         self._expires_at = time.monotonic() + int(body.get("expires_in", 3600)) - 60
 
@@ -125,9 +145,15 @@ class ZohoCRMClient(CRMClient):
     @staticmethod
     def _send(method: str, url: str, **kwargs: Any) -> requests.Response:
         try:
-            return requests.request(method, url, timeout=TIMEOUT, **kwargs)
+            # Every request carries a credential, so never follow a redirect.
+            resp = requests.request(
+                method, url, timeout=TIMEOUT, allow_redirects=False, **kwargs
+            )
         except requests.RequestException as exc:
             raise CRMError(f"Could not reach Zoho ({type(exc).__name__})") from exc
+        if 300 <= resp.status_code < 400:
+            raise CRMError("Zoho sent an unexpected redirect, which was not followed")
+        return resp
 
     @staticmethod
     def _json(resp: requests.Response) -> dict[str, Any]:

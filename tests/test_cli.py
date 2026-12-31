@@ -179,6 +179,15 @@ class ClaudeClientTests(unittest.TestCase):
             with self.assertRaises(ClaudeAPIError):
                 self.call()
 
+    def test_redirects_are_not_followed(self):
+        resp = requests.Response()
+        resp.status_code = 307
+        resp._content = b"{}"
+        with mock.patch("requests.post", return_value=resp) as post:
+            with self.assertRaisesRegex(ClaudeAPIError, "redirect"):
+                self.call()
+        self.assertIs(post.call_args.kwargs["allow_redirects"], False)
+
     def test_api_error_message_is_surfaced(self):
         resp = requests.Response()
         resp.status_code = 404
