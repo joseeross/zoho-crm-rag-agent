@@ -13,20 +13,19 @@ definitions).
 - **RAG over CRM knowledge**: a TF-IDF retriever (`scikit-learn`) pulls the
   most relevant policy/FAQ snippets into context before Claude answers, so
   responses are grounded instead of guessed.
-- **A swappable CRM client boundary**: `crm/client.py` defines the
-  `CRMClient` interface the agent codes against. This repo ships with
-  `MockCRMClient`, seeded with sample data, so the whole thing runs
-  end-to-end with no credentials. `ZohoCRMClient` is a documented stub: it
-  describes the REST + OAuth calls needed but does not implement them.
+- **A swappable CRM client**: the agent codes against the `CRMClient`
+  interface. `MockCRMClient` runs on sample data with no credentials, and
+  `ZohoCRMClient` talks to a real Zoho CRM account (REST API v8, OAuth
+  refresh tokens, COQL queries). Environment variables pick which one runs.
 - **Safe tool dispatch**: tool input is validated, bad calls go back to
   Claude as errors it can correct, and leads that match an existing contact
-  are not recreated.
+  are not recreated. Creating a lead in a real Zoho account asks first.
 
-## Why it's mocked, not "live"
+## Status
 
-This is a self-directed portfolio build, not a client deliverable — there's
-no live Zoho org to connect it to. Going live means implementing the
-`ZohoCRMClient` methods, then swapping the client in `agent/tools.py`.
+This is a self-directed portfolio build, not a client deliverable. The Zoho
+client is written from Zoho's v8 documentation and tested against simulated
+responses; it has **not yet been run against a live Zoho account**.
 
 ## Run it
 
@@ -58,6 +57,25 @@ Enterprise contracts follow the terms in the signed order form, which take
 precedence over this default policy.
 ```
 
+## Connect a real Zoho account
+
+1. In the [Zoho API console](https://api-console.zoho.com/), create a Self
+   Client and generate a code with these scopes:
+   `ZohoCRM.coql.READ,ZohoCRM.modules.contacts.READ,ZohoCRM.modules.deals.READ,ZohoCRM.modules.accounts.READ,ZohoCRM.modules.leads.READ,ZohoCRM.modules.leads.CREATE`
+2. Exchange the code for a refresh token, following
+   [Zoho's OAuth guide](https://www.zoho.com/crm/developer/docs/api/v8/access-refresh.html).
+3. Set the variables below, plus `ANTHROPIC_API_KEY`, and run
+   `python -m agent.cli`. Never commit these values.
+
+| Variable | Value |
+| --- | --- |
+| `ZOHO_CLIENT_ID` | from the API console |
+| `ZOHO_CLIENT_SECRET` | from the API console |
+| `ZOHO_REFRESH_TOKEN` | from step 2 |
+| `ZOHO_ACCOUNTS_URL` | only outside the US, e.g. `https://accounts.zoho.eu` |
+
+Start with a test account: the agent can create real leads.
+
 ## Layout
 
 ```
@@ -67,13 +85,15 @@ agent/
   tools.py        tool schemas + dispatch to the CRM client
   rag.py          TF-IDF retriever over data/knowledge/
 crm/
-  client.py       CRMClient interface, MockCRMClient, ZohoCRMClient stub
+  client.py       CRMClient interface, MockCRMClient, client selection
+  zoho.py         ZohoCRMClient: OAuth, COQL reads, lead creation
 data/
   knowledge/      CRM policy/FAQ documents used for retrieval
   seed_crm.json   sample contacts/deals for the mock client
 tests/
   test_cli.py     live loop (faked API), API errors, offline mode
   test_rag.py     retrieval correctness
+  test_zoho.py    Zoho client against simulated responses
   test_tools.py   tool dispatch + mock CRM behavior
 ```
 
@@ -85,5 +105,5 @@ python -m unittest discover -s tests -v
 
 ## Stack
 
-Python · Anthropic Messages API (tool use) · scikit-learn (TF-IDF retrieval)
+Python · Anthropic Messages API (tool use) · Zoho CRM API v8 · scikit-learn (TF-IDF retrieval)
 · unittest

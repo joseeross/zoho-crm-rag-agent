@@ -8,6 +8,7 @@ import requests
 from agent.claude_client import ClaudeAPIError, ClaudeClient
 from agent.cli import run_live_turn, run_offline_turn
 from agent.rag import Retriever
+from agent.tools import dispatch
 
 KNOWLEDGE_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "knowledge")
 
@@ -56,6 +57,13 @@ class LiveTurnTests(unittest.TestCase):
                 client = FakeClient(tool_use(name, tool_input), text("ok"))
                 self.assertEqual(run_live_turn(client, self.retriever, "hi"), "ok")
                 self.assertTrue(client.calls[1]["messages"][-1]["content"][0]["is_error"])
+
+    def test_declined_lead_is_not_created(self):
+        lead = {"name": "Zed Quill", "company": "Quill", "email": "zed@quill.example"}
+        client = FakeClient(tool_use("create_lead", lead), text("ok"))
+        run_live_turn(client, self.retriever, "add Zed", confirm=lambda _: False)
+        self.assertIn("declined", client.calls[1]["messages"][-1]["content"][0]["content"])
+        self.assertEqual(dispatch("search_contacts", {"query": "Zed"})["contacts"], [])
 
     def test_history_carries_over_and_system_prompt_is_stable(self):
         client = FakeClient(text("one"), text("two"))

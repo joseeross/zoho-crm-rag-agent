@@ -7,11 +7,12 @@ import json
 import os
 import re
 import sys
+from typing import Callable
 
 from agent.claude_client import ClaudeAPIError, ClaudeClient
 from agent.rag import Retriever
-from agent.tools import TOOL_SCHEMAS, dispatch
-from crm.client import MockCRMClient
+from agent.tools import TOOL_SCHEMAS, dispatch, use_crm
+from crm.client import CRMError, MockCRMClient, create_crm_client
 
 SYSTEM_PROMPT = (
     "You are a CRM assistant. Use the search_contacts, get_deal_status, and "
@@ -23,12 +24,20 @@ SYSTEM_PROMPT = (
 KNOWLEDGE_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "knowledge")
 
 
-def _run_tool(block: dict) -> dict:
-    """Runs one tool call. Bad input goes back to Claude as an error to correct."""
+def _confirm_write(tool_input: dict) -> bool:
+    print(f"About to create this lead in Zoho: {json.dumps(tool_input, ensure_ascii=False)}")
+    return input("Create it? [y/N] ").strip().lower() in ("y", "yes")
+
+
+def _run_tool(block: dict, confirm: Callable[[dict], bool] | None) -> dict:
+    """Runs one tool call. Failures go back to Claude as errors to act on."""
     result = {"type": "tool_result", "tool_use_id": block["id"]}
+    if block["name"] == "create_lead" and confirm and not confirm(block["input"]):
+        result["content"] = "The user declined. No lead was created."
+        return result
     try:
         result["content"] = json.dumps(dispatch(block["name"], block["input"]))
-    except ValueError as exc:
+    except (ValueError, CRMError) as exc:
         result["content"] = str(exc)
         result["is_error"] = True
     return result
@@ -39,13 +48,15 @@ def run_live_turn(
     retriever: Retriever,
     user_text: str,
     history: list[dict] | None = None,
+    confirm: Callable[[dict], bool] | None = None,
 ) -> str:
     """Full agentic loop: retrieve -> call Claude -> dispatch tool calls -> respond.
 
     `history` carries the conversation between turns and is only updated when
     the turn succeeds. Retrieved context goes in the user message, not the
     system prompt: the API rejects thinking blocks whose earlier turns or
-    system prompt have changed.
+    system prompt have changed. `confirm`, if given, is asked before a lead
+    is created.
     """
     chunks = retriever.query(user_text)
     context = "\n\n".join(f"[{c.source}]\n{c.text}" for c in chunks)
@@ -71,7 +82,7 @@ def run_live_turn(
 
         messages.append({"role": "assistant", "content": content})
         messages.append(
-            {"role": "user", "content": [_run_tool(b) for b in content if b["type"] == "tool_use"]}
+            {"role": "user", "content": [_run_tool(b, confirm) for b in content if b["type"] == "tool_use"]}
         )
 
     return "(gave up after too many tool-call rounds)"
@@ -116,14 +127,24 @@ def run_offline_turn(retriever: Retriever, user_text: str) -> str:
     return "I don't have a tool or policy match for that in offline demo mode."
 
 
-def main() -> None:
+def main() -> str | None:
+    """Returns an error message if the settings are unusable."""
     retriever = Retriever(KNOWLEDGE_DIR)
     client = ClaudeClient()
+    try:
+        crm = create_crm_client()
+    except CRMError as exc:
+        return str(exc)
+    sample_data = isinstance(crm, MockCRMClient)
+    if not sample_data and not client.available:
+        return "Zoho credentials are set, but ANTHROPIC_API_KEY is not. Offline mode only works with sample data."
+    use_crm(crm)
 
     history: list[dict] = []
 
     mode = "live" if client.available else "offline demo"
-    print(f"Zoho CRM RAG Agent ({mode} mode). Ctrl-D to exit.\n")
+    data = "sample data" if sample_data else "Zoho CRM"
+    print(f"Zoho CRM RAG Agent ({mode} mode, {data}). Ctrl-D to exit.\n")
 
     while True:
         try:
@@ -136,7 +157,8 @@ def main() -> None:
 
         if client.available:
             try:
-                print(run_live_turn(client, retriever, user_text, history))
+                confirm = None if sample_data else _confirm_write
+                print(run_live_turn(client, retriever, user_text, history, confirm))
             except ClaudeAPIError as exc:
                 print(f"({exc})")
         else:

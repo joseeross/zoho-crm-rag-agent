@@ -6,9 +6,14 @@ from dataclasses import asdict
 
 from crm.client import CRMClient, MockCRMClient
 
-# Swap MockCRMClient() -> ZohoCRMClient() here once that stub is implemented. Nothing else in the agent needs to change — that's the point of
-# coding to the CRMClient interface.
 _crm: CRMClient = MockCRMClient()
+
+
+def use_crm(client: CRMClient) -> None:
+    """Sets the CRM that tool calls run against (sample data by default)."""
+    global _crm
+    _crm = client
+
 
 TOOL_SCHEMAS = [
     {
@@ -71,7 +76,7 @@ def dispatch(tool_name: str, tool_input: dict) -> dict:
         name = _required(tool_input, "name")
         company = _required(tool_input, "company")
         email = _required(tool_input, "email")
-        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        if not re.fullmatch(r"[^@\s]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", email):
             raise ValueError(f"'{email}' is not a valid email address")
 
         existing = _crm.find_duplicate(name, email)
