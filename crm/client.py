@@ -1,16 +1,12 @@
 """CRM client interface + a mock implementation.
 
-`ZohoCRMClient` documents the shape a live integration would take: Zoho's
-REST API (https://www.zohoapis.com/crm/v7/) authenticated with an
-OAuth 2.0 access token that's refreshed from a stored refresh token. It is
-not wired up to a real org here (this is a self-directed demo, not a client
-deliverable) — but the method signatures, pagination, and error handling
-below are what the real client implements, so swapping `MockCRMClient` for
-`ZohoCRMClient` in `agent/tools.py` is a one-line change once real
-credentials exist.
+The agent codes against `CRMClient`. `MockCRMClient` runs on sample data with
+no credentials; `crm.zoho.ZohoCRMClient` talks to a real Zoho CRM account.
+`create_crm_client` picks one from the environment.
 """
 from __future__ import annotations
 
+import difflib
 import json
 import os
 from abc import ABC, abstractmethod
@@ -33,8 +29,16 @@ class Deal:
     name: str
     company: str
     stage: str
-    amount: float
-    expected_close: str
+    amount: Optional[float]
+    expected_close: Optional[str]
+
+
+class CRMError(RuntimeError):
+    """A failed CRM call, with a message fit to show the user."""
+
+
+def similar_names(a: str, b: str) -> bool:
+    return difflib.SequenceMatcher(None, a.lower(), b.lower()).ratio() >= 0.85
 
 
 class CRMClient(ABC):
@@ -49,46 +53,14 @@ class CRMClient(ABC):
         ...
 
     @abstractmethod
+    def find_duplicate(self, name: str, email: str) -> Optional[Contact]:
+        """An existing contact with the same email domain and a similar name."""
+        ...
+
+    @abstractmethod
     def create_lead(self, name: str, company: str, email: str) -> str:
         """Returns the new lead's ID."""
         ...
-
-
-class ZohoCRMClient(CRMClient):
-    """Real Zoho CRM v7 REST client (not connected in this demo).
-
-    A working implementation needs:
-      - ZOHO_CLIENT_ID / ZOHO_CLIENT_SECRET / ZOHO_REFRESH_TOKEN env vars
-      - a token-refresh call to https://accounts.zoho.com/oauth/v2/token
-        before each session (access tokens expire in 1h)
-      - requests against https://www.zohoapis.com/crm/v7/{Contacts,Deals}
-        with the `criteria` query param for search, and standard
-        pagination via `page` / `per_page`
-
-    Raises NotImplementedError here since this repo ships no live
-    credentials — see MockCRMClient for the runnable demo path.
-    """
-
-    def __init__(self) -> None:
-        self.client_id = os.environ.get("ZOHO_CLIENT_ID")
-        self.client_secret = os.environ.get("ZOHO_CLIENT_SECRET")
-        self.refresh_token = os.environ.get("ZOHO_REFRESH_TOKEN")
-
-    def search_contacts(self, query: str) -> list[Contact]:
-        raise NotImplementedError(
-            "ZohoCRMClient requires live Zoho OAuth credentials. "
-            "Use MockCRMClient for the offline demo."
-        )
-
-    def get_deal_status(self, company: str) -> Optional[Deal]:
-        raise NotImplementedError(
-            "ZohoCRMClient requires live Zoho OAuth credentials."
-        )
-
-    def create_lead(self, name: str, company: str, email: str) -> str:
-        raise NotImplementedError(
-            "ZohoCRMClient requires live Zoho OAuth credentials."
-        )
 
 
 class MockCRMClient(CRMClient):
@@ -119,6 +91,14 @@ class MockCRMClient(CRMClient):
                 return d
         return None
 
+    def find_duplicate(self, name: str, email: str) -> Optional[Contact]:
+        domain = email.rpartition("@")[2].lower()
+        for c in self._contacts:
+            same_domain = c.email.rpartition("@")[2].lower() == domain
+            if same_domain and similar_names(c.name, name):
+                return c
+        return None
+
     def create_lead(self, name: str, company: str, email: str) -> str:
         self._next_id += 1
         lead_id = f"LEAD-{self._next_id}"
@@ -126,3 +106,12 @@ class MockCRMClient(CRMClient):
             Contact(id=lead_id, name=name, company=company, email=email, phone="")
         )
         return lead_id
+
+
+def create_crm_client() -> CRMClient:
+    """The Zoho client if any ZOHO_* credential is set, otherwise the mock."""
+    from crm.zoho import REQUIRED_ENV, ZohoCRMClient
+
+    if any(os.environ.get(name) for name in REQUIRED_ENV):
+        return ZohoCRMClient.from_env()
+    return MockCRMClient()
