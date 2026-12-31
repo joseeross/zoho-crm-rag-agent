@@ -56,6 +56,8 @@ class ZohoCRMClient(CRMClient):
         self._access_token = ""
         self._api_domain = ""
         self._expires_at = 0.0
+        # Emails of leads whose creation Zoho never confirmed or rejected.
+        self._unconfirmed: set[str] = set()
 
     @classmethod
     def from_env(cls) -> "ZohoCRMClient":
@@ -103,13 +105,13 @@ class ZohoCRMClient(CRMClient):
                     raise CRMError(f"Zoho error {resp.status_code}")
             except CRMError as exc:
                 if write:
-                    raise CRMWriteUnknown(
-                        f"{exc}. The record may have been created: check Zoho before retrying."
-                    ) from exc
+                    raise _write_unknown(str(exc)) from exc
                 raise
             if body.get("code") == "INVALID_TOKEN" and attempt == 0:
                 self._expires_at = 0.0  # revoked early: refresh and retry once
                 continue
+            if write and not resp.ok and not ("data" in body or "code" in body):
+                raise _write_unknown(f"Zoho error {resp.status_code}")
             if not resp.ok and "data" not in body:
                 raise CRMError(
                     f"Zoho error {resp.status_code}: "
@@ -144,10 +146,20 @@ class ZohoCRMClient(CRMClient):
         for page in range(MAX_PAGES):
             body = self._request(
                 "coql",
-                {"select_query": f"{select_query} limit {PAGE_SIZE} offset {page * PAGE_SIZE}"},
+                {"select_query": f"{select_query} limit {page * PAGE_SIZE}, {PAGE_SIZE}"},
             )
-            rows += body.get("data") or []
-            if not (body.get("info") or {}).get("more_records"):
+            if not body:  # 204: nothing (more) matches
+                return rows
+            data, info = body.get("data"), body.get("info")
+            more = info.get("more_records") if isinstance(info, dict) else None
+            if (
+                not isinstance(data, list)
+                or not all(isinstance(r, dict) and r.get("id") for r in data)
+                or not isinstance(more, bool)
+            ):
+                raise CRMError("Zoho returned an incomplete response, so results may be missing")
+            rows += data
+            if not more:
                 return rows
         raise CRMError(f"More than {len(rows)} Zoho records match. Use a more specific search.")
 
@@ -226,28 +238,61 @@ class ZohoCRMClient(CRMClient):
                 yield _person(row, company_field)
 
     def create_lead(self, name: str, company: str, email: str) -> str:
+        key = email.lower()
+        if key in self._unconfirmed:
+            raise CRMError(
+                f"Not attempted: an earlier lead for {email} was never confirmed. Check Zoho; "
+                "if the lead is not there, restart the assistant to try again."
+            )
         first, _, last = name.rpartition(" ")
         record = {"Last_Name": last, "Company": company, "Email": email}
         if first:
             record["First_Name"] = first
+
+        # Unconfirmed until Zoho clearly accepts or rejects it, so that an
+        # interruption at any point still blocks a repeat.
+        self._unconfirmed.add(key)
+        try:
+            lead_id = self._insert_lead(record)
+        except CRMWriteUnknown:
+            raise
+        except CRMError:
+            self._unconfirmed.discard(key)
+            raise
+        self._unconfirmed.discard(key)
+        return lead_id
+
+    def _insert_lead(self, record: dict[str, str]) -> str:
         body = self._request(
             "Leads",
             {
                 "data": [record],
-                # Zoho runs workflows and cadences on new records by default,
+                # Zoho runs automations and cadences on new records by default,
                 # which could email the lead. The user only approved the record.
                 "trigger": [],
                 "skip_feature_execution": [{"name": "cadences"}],
             },
             write=True,
         )
-        result = (body.get("data") or [{}])[0]
-        if result.get("code") != "SUCCESS":
-            raise CRMError(
-                f"Zoho did not create the lead: {result.get('code', 'unknown')} "
-                f"{result.get('message', '')}".strip()
-            )
-        return result["details"]["id"]
+        data = body.get("data")
+        result = data[0] if isinstance(data, list) and len(data) == 1 else None
+        if isinstance(result, dict):
+            details = result.get("details")
+            lead_id = details.get("id") if isinstance(details, dict) else None
+            if result.get("code") == "SUCCESS" and lead_id:
+                return str(lead_id)
+            if result.get("status") == "error":
+                raise CRMError(
+                    f"Zoho did not create the lead: {result.get('code', 'unknown')} "
+                    f"{result.get('message', '')}".strip()
+                )
+        raise _write_unknown("Zoho sent an unclear response")
+
+
+def _write_unknown(reason: str) -> CRMWriteUnknown:
+    return CRMWriteUnknown(
+        f"{reason}. The record may have been created: check Zoho before retrying."
+    )
 
 
 def _person(row: dict[str, Any], company_field: str) -> Contact:

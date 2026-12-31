@@ -20,7 +20,7 @@ definitions).
 - **Safe tool dispatch**: tool input is validated, bad calls go back to
   Claude as errors it can correct, and leads that match an existing contact
   are not recreated. Creating a lead in a real Zoho account asks first,
-  with Zoho workflows and cadences switched off for that record.
+  with Zoho automations and cadences switched off for that record.
 
 ## Status
 

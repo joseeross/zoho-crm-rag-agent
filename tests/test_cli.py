@@ -33,6 +33,22 @@ def text(value):
     return {"stop_reason": "end_turn", "content": [{"type": "text", "text": value}]}
 
 
+def leads(*names):
+    """Claude asking to create several leads at once."""
+    return {
+        "stop_reason": "tool_use",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": name,
+                "name": "create_lead",
+                "input": {"name": name, "company": name, "email": f"{name}@{name}.example"},
+            }
+            for name in names
+        ],
+    }
+
+
 def tool_use(name, tool_input):
     return {
         "stop_reason": "tool_use",
@@ -89,6 +105,49 @@ class LiveTurnTests(unittest.TestCase):
             client = FakeClient(tool_use("create_lead", lead), ClaudeAPIError("down"))
             self.assertIn("not confirmed", run_live_turn(client, self.retriever, "add Ivy", []))
 
+    def test_writes_are_shown_whatever_claude_says(self):
+        with mock.patch("agent.tools._crm", MockCRMClient()):
+            client = FakeClient(leads("ivy"), text("No lead was created."))
+            self.assertIn("Created lead LEAD-", run_live_turn(client, self.retriever, "add"))
+
+        crm = MockCRMClient()
+        crm.create_lead = mock.Mock(side_effect=CRMWriteUnknown("Timed out"))
+        with mock.patch("agent.tools._crm", crm):
+            client = FakeClient(leads("ivy"), text("All done!"))
+            self.assertIn("not confirmed", run_live_turn(client, self.retriever, "add"))
+
+    def test_no_more_writes_after_an_uncertain_one(self):
+        crm = MockCRMClient()
+        crm.create_lead = mock.Mock(side_effect=CRMWriteUnknown("Timed out"))
+        confirm = mock.Mock(return_value=True)
+        with mock.patch("agent.tools._crm", crm):
+            client = FakeClient(leads("ivy", "bo"), leads("ivy"), text("ok"))
+            run_live_turn(client, self.retriever, "add", confirm=confirm)
+        self.assertEqual(crm.create_lead.call_count, 1)
+        self.assertEqual(confirm.call_count, 1)
+
+    def test_writes_survive_interruptions_and_unexpected_errors(self):
+        for confirm, after in [
+            (mock.Mock(side_effect=[True, EOFError]), None),
+            (mock.Mock(side_effect=[True, KeyboardInterrupt]), None),
+            (mock.Mock(return_value=True), KeyError("type")),
+        ]:
+            with self.subTest(after=after), mock.patch("agent.tools._crm", MockCRMClient()):
+                history = []
+                client = FakeClient(leads("ivy", "bo"), after)
+                reply = run_live_turn(client, self.retriever, "add", history, confirm)
+                self.assertIn("for ivy.", reply)
+                self.assertIn("for ivy.", history[-1]["content"])
+
+    def test_interrupted_write_is_reported(self):
+        crm = MockCRMClient()
+        crm.create_lead = mock.Mock(side_effect=KeyboardInterrupt)
+        history = []
+        with mock.patch("agent.tools._crm", crm):
+            reply = run_live_turn(FakeClient(leads("ivy")), self.retriever, "add", history)
+        self.assertIn("not confirmed", reply)
+        self.assertIn("not confirmed", history[-1]["content"])
+
     def test_failure_without_writes_leaves_history_untouched(self):
         history = []
         with self.assertRaises(ClaudeAPIError):
@@ -130,7 +189,15 @@ class ClaudeClientTests(unittest.TestCase):
 
 
     def test_unreadable_success_response_is_wrapped(self):
-        for body in (b"<html>", b"[]", b"{}"):
+        for body in (
+            b"<html>",
+            b"[]",
+            b"{}",
+            b'{"content": ["x"]}',
+            b'{"content": [{"type": "text"}]}',
+            b'{"content": [{"type": "tool_use", "id": "1", "name": "n"}]}',
+            b'{"content": [], "stop_reason": "tool_use"}',
+        ):
             resp = requests.Response()
             resp.status_code = 200
             resp._content = body

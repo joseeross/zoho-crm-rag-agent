@@ -19,6 +19,10 @@ def response(body, status=200):
     return resp
 
 
+def rows_found(*rows, more=False):
+    return response({"data": list(rows), "info": {"count": len(rows), "more_records": more}})
+
+
 class ZohoClientTests(unittest.TestCase):
     def setUp(self):
         self.client = ZohoCRMClient("id", "sec", "ref")
@@ -37,7 +41,7 @@ class ZohoClientTests(unittest.TestCase):
             "id": "9", "Deal_Name": "Site", "Stage": "Proposal", "Amount": 5.0,
             "Closing_Date": "2027-01-31", "Account_Name.Account_Name": "Acme Corp",
         }
-        self.replies(response(TOKEN), response({"data": [row]}), response(None, 204))
+        self.replies(response(TOKEN), rows_found(row), response(None, 204))
         self.assertEqual(self.client.find_deals("acme")[0].stage, "Proposal")
         self.assertEqual(self.client.find_deals("nobody"), [])
         self.assertEqual(self.http.call_count, 3)  # token is reused
@@ -52,7 +56,7 @@ class ZohoClientTests(unittest.TestCase):
             {"id": "1", "First_Name": "Pat", "Last_Name": "O'Brien"},
             {"id": "2", "First_Name": "Kim", "Last_Name": "Brienne"},
         ]
-        self.replies(response(TOKEN), response({"data": rows}))
+        self.replies(response(TOKEN), rows_found(*rows))
         found = self.client.search_contacts("Pat O'Brien")
         self.assertEqual([c.id for c in found], ["1"])
 
@@ -64,20 +68,35 @@ class ZohoClientTests(unittest.TestCase):
 
     def test_all_pages_are_read(self):
         def page(n, more):
-            row = {"id": str(n), "Last_Name": "Ruiz"}
-            return response({"data": [row], "info": {"more_records": more}})
+            return rows_found({"id": str(n), "Last_Name": "Ruiz"}, more=more)
 
         self.replies(response(TOKEN), page(1, True), page(2, False))
         self.assertEqual([c.id for c in self.client.search_contacts("ruiz")], ["1", "2"])
-        self.assertTrue(self.sent(2)["select_query"].endswith("limit 200 offset 200"))
+        self.assertTrue(self.sent(1)["select_query"].endswith(" limit 0, 200"))
+        self.assertTrue(self.sent(2)["select_query"].endswith(" limit 200, 200"))
 
         self.replies(*[page(n, True) for n in range(MAX_PAGES)])
         with self.assertRaisesRegex(CRMError, "more specific"):
             self.client.search_contacts("ruiz")
 
+    def test_incomplete_query_responses_are_rejected(self):
+        row = {"id": "1"}
+        for body in (
+            {"data": [row]},
+            {"data": [row], "info": {}},
+            {"data": [row], "info": {"more_records": None}},
+            {"info": {"more_records": False}},
+            {"data": ["x"], "info": {"more_records": False}},
+        ):
+            with self.subTest(body=body):
+                self.client = ZohoCRMClient("id", "sec", "ref")
+                self.replies(response(TOKEN), response(body))
+                with self.assertRaisesRegex(CRMError, "incomplete"):
+                    self.client.find_deals("acme")
+
     def test_duplicate_check(self):
         lead = {"id": "7", "First_Name": "Ana", "Last_Name": "Ruiz", "Email": "ana@x.example", "Company": "X"}
-        none, hit = response(None, 204), response({"data": [lead]})
+        none, hit = response(None, 204), rows_found(lead)
         for name, email, replies in [
             ("Bob Jones", "ANA@X.example", [none, hit]),  # same email, found in Leads
             ("ana ruiz", "sales@x.example", [none, none, none, hit]),  # similar name
@@ -89,7 +108,7 @@ class ZohoClientTests(unittest.TestCase):
 
     def test_email_with_apostrophe_stays_out_of_the_query(self):
         row = {"id": "3", "Last_Name": "O'Brien", "Email": "o'brien@x.example"}
-        self.replies(response(TOKEN), response({"data": [row]}))
+        self.replies(response(TOKEN), rows_found(row))
         self.assertEqual(self.client.find_duplicate("Al Zed", "o'brien@x.example").id, "3")
         self.assertNotIn("brien", self.sent(1)["select_query"])
 
@@ -102,21 +121,45 @@ class ZohoClientTests(unittest.TestCase):
         self.assertEqual(self.sent(1)["trigger"], [])
         self.assertEqual(self.sent(1)["skip_feature_execution"], [{"name": "cadences"}])
 
-    def test_unclear_write_outcome_is_flagged(self):
-        for reply in (requests.ReadTimeout(), response({"code": "INTERNAL_ERROR"}, 500)):
-            with self.subTest(reply=reply):
+    def test_unclear_write_outcome_is_flagged_and_never_repeated(self):
+        for reply in (
+            requests.ReadTimeout(),
+            response({"code": "INTERNAL_ERROR"}, 500),
+            response(None, 204),
+            response({}),
+            response({"data": {}}),
+            response({"data": []}),
+            response({"data": ["x"]}),
+            response({"data": [{"code": "SUCCESS"}]}),
+            response({"message": "?"}, 400),
+        ):
+            with self.subTest(reply=getattr(reply, "content", reply)):
                 self.client = ZohoCRMClient("id", "sec", "ref")
+                self.http.reset_mock()
                 self.replies(response(TOKEN), reply)
                 with self.assertRaisesRegex(CRMWriteUnknown, "may have been created"):
                     self.client.create_lead("Ana", "X", "ana@x.example")
-                self.assertEqual(self.http.call_count, 2)  # never retried
-                self.http.reset_mock()
+                with self.assertRaisesRegex(CRMError, "Not attempted"):
+                    self.client.create_lead("Ana", "X", "ANA@x.example")
+                self.assertEqual(self.http.call_count, 2)
+
+    def test_interrupted_write_is_not_repeated(self):
+        self.replies(response(TOKEN), KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            self.client.create_lead("Ana", "X", "ana@x.example")
+        with self.assertRaisesRegex(CRMError, "Not attempted"):
+            self.client.create_lead("Ana", "X", "ana@x.example")
 
     def test_rejected_lead_raises(self):
         bad = {"data": [{"code": "DUPLICATE_DATA", "message": "duplicate data", "status": "error"}]}
         self.replies(response(TOKEN), response(bad, 400))
         with self.assertRaisesRegex(CRMError, "DUPLICATE_DATA"):
             self.client.create_lead("Ana", "X", "ana@x.example")
+
+        # A clear rejection can be retried.
+        ok = {"data": [{"code": "SUCCESS", "details": {"id": "55"}, "status": "success"}]}
+        self.replies(response(ok, 201))
+        self.assertEqual(self.client.create_lead("Ana", "X", "ana@x.example"), "55")
 
     def test_expired_token_is_refreshed_once(self):
         expired = response({"code": "INVALID_TOKEN", "message": "invalid"}, 401)

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+from dataclasses import dataclass, field
 from typing import Callable
 
 from agent.claude_client import ClaudeAPIError, ClaudeClient
@@ -27,33 +28,57 @@ SAMPLE_KNOWLEDGE_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "kn
 
 def _confirm_write(tool_input: dict) -> bool:
     print(f"About to create this lead in Zoho: {json.dumps(tool_input, ensure_ascii=False)}")
-    print("Workflows and cadences are switched off for it.")
+    print("Zoho automations and cadences are switched off for it.")
     return input("Create it? [y/N] ").strip().lower() in ("y", "yes")
 
 
-def _run_tool(
-    block: dict, confirm: Callable[[dict], bool] | None, writes: list[str]
-) -> dict:
+@dataclass
+class WriteLog:
+    """What one turn did, or may have done, to the CRM."""
+
+    entries: list[str] = field(default_factory=list)
+    uncertain: bool = False
+
+    def add_uncertain(self, name: str, reason: str) -> None:
+        self.entries.append(f"Lead for {name} not confirmed. {reason}")
+        self.uncertain = True
+
+
+def _run_tool(block: dict, confirm: Callable[[dict], bool] | None, writes: WriteLog) -> dict:
     """Runs one tool call. Failures go back to Claude as errors to act on.
 
-    CRM writes, confirmed or possible, are added to `writes`.
+    Leads created, or possibly created, are added to `writes`.
     """
     result = {"type": "tool_result", "tool_use_id": block["id"]}
-    if block["name"] == "create_lead" and confirm and not confirm(block["input"]):
+    is_write = block["name"] == "create_lead"
+    if is_write and writes.uncertain:
+        result["content"] = (
+            "Not attempted: an earlier lead in this turn was not confirmed. "
+            "Ask the user to check the CRM first."
+        )
+        result["is_error"] = True
+        return result
+    if is_write and confirm and not confirm(block["input"]):
         result["content"] = "The user declined. No lead was created."
         return result
+
+    name = block["input"].get("name")
     try:
         output = dispatch(block["name"], block["input"])
-        result["content"] = json.dumps(output)
         if output.get("created"):
-            writes.append(f"Created lead {output['lead_id']} for {block['input']['name']}.")
+            writes.entries.append(f"Created lead {output['lead_id']} for {name}.")
+        result["content"] = json.dumps(output)
     except CRMWriteUnknown as exc:
-        writes.append(f"Lead for {block['input']['name']} not confirmed. {exc}")
+        writes.add_uncertain(name, str(exc))
         result["content"] = str(exc)
         result["is_error"] = True
     except (ValueError, CRMError) as exc:
         result["content"] = str(exc)
         result["is_error"] = True
+    except BaseException:  # including Ctrl-C while waiting for the CRM
+        if is_write:
+            writes.add_uncertain(name, "It was interrupted: check the CRM before retrying.")
+        raise
     return result
 
 
@@ -66,27 +91,32 @@ def run_live_turn(
 ) -> str:
     """Runs one user turn and returns the reply.
 
-    `history` carries the conversation between turns. If a turn fails, its
-    messages are dropped, but any CRM writes it made are still recorded there
-    and reported to the user. `confirm`, if given, is asked before a lead is
-    created.
+    Any CRM writes are listed after the reply, whatever Claude says about
+    them. `history` carries the conversation between turns. If a turn fails,
+    its messages are dropped but its writes are still recorded there.
+    `confirm`, if given, is asked before a lead is created.
     """
     history = [] if history is None else history
-    writes: list[str] = []
+    writes = WriteLog()
+    messages = None
     try:
         reply, messages = _run_loop(client, retriever, user_text, history, confirm, writes)
-    except ClaudeAPIError as exc:
-        if not writes:
+    except (KeyboardInterrupt, EOFError):
+        reply = "(interrupted)"
+    except Exception as exc:
+        if not writes.entries:
             raise
-        reply, messages = f"({exc})", None
+        reply = f"({exc})" if isinstance(exc, ClaudeAPIError) else f"(unexpected error: {exc!r})"
 
+    note = "CRM activity: " + " ".join(writes.entries)
     if messages is not None:
         history[:] = messages
-    elif writes:
-        note = "This turn did not finish, but it did reach the CRM: " + " ".join(writes)
-        history += [{"role": "user", "content": user_text}, {"role": "assistant", "content": note}]
-        reply = f"{reply}\n{note}"
-    return reply
+    elif writes.entries:
+        history += [
+            {"role": "user", "content": user_text},
+            {"role": "assistant", "content": f"This turn did not finish. {note}"},
+        ]
+    return f"{reply}\n[{note}]" if writes.entries else reply
 
 
 def _run_loop(
@@ -95,7 +125,7 @@ def _run_loop(
     user_text: str,
     history: list[dict],
     confirm: Callable[[dict], bool] | None,
-    writes: list[str],
+    writes: WriteLog,
 ) -> tuple[str, list[dict] | None]:
     """retrieve -> call Claude -> dispatch tool calls -> respond.
 
@@ -202,7 +232,7 @@ def main() -> str | None:
     while True:
         try:
             user_text = input("> ").strip()
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
             print()
             break
         if not user_text:
