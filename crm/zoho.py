@@ -11,15 +11,23 @@ from __future__ import annotations
 import os
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import requests
 
-from crm.client import Contact, CRMClient, CRMError, Deal, similar_names
+from crm.client import (
+    Contact,
+    CRMClient,
+    CRMError,
+    CRMWriteUnknown,
+    Deal,
+    similar_names,
+)
 
 API_VERSION = "v8"
 TIMEOUT = 30
-MAX_ROWS = 200
+PAGE_SIZE = 200  # the most COQL returns per call
+MAX_PAGES = 10
 
 REQUIRED_ENV = ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN")
 
@@ -75,19 +83,30 @@ class ZohoCRMClient(CRMClient):
         # Refresh a minute early so a token never expires mid-request.
         self._expires_at = time.monotonic() + int(body.get("expires_in", 3600)) - 60
 
-    def _request(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _request(
+        self, path: str, payload: dict[str, Any], write: bool = False
+    ) -> dict[str, Any]:
         for attempt in range(2):
             if time.monotonic() >= self._expires_at:
                 self._refresh()
-            resp = self._send(
-                "POST",
-                f"{self._api_domain}/crm/{API_VERSION}/{path}",
-                json=payload,
-                headers={"Authorization": f"Zoho-oauthtoken {self._access_token}"},
-            )
-            if resp.status_code == 204:
-                return {}
-            body = self._json(resp)
+            try:
+                resp = self._send(
+                    "POST",
+                    f"{self._api_domain}/crm/{API_VERSION}/{path}",
+                    json=payload,
+                    headers={"Authorization": f"Zoho-oauthtoken {self._access_token}"},
+                )
+                if resp.status_code == 204:
+                    return {}
+                body = self._json(resp)
+                if resp.status_code >= 500:
+                    raise CRMError(f"Zoho error {resp.status_code}")
+            except CRMError as exc:
+                if write:
+                    raise CRMWriteUnknown(
+                        f"{exc}. The record may have been created: check Zoho before retrying."
+                    ) from exc
+                raise
             if body.get("code") == "INVALID_TOKEN" and attempt == 0:
                 self._expires_at = 0.0  # revoked early: refresh and retry once
                 continue
@@ -117,7 +136,20 @@ class ZohoCRMClient(CRMClient):
         return body
 
     def _query(self, select_query: str) -> list[dict[str, Any]]:
-        return self._request("coql", {"select_query": select_query}).get("data") or []
+        """All matching rows. Raises rather than return a partial result.
+
+        `select_query` needs an `order by` so that pages do not overlap.
+        """
+        rows: list[dict[str, Any]] = []
+        for page in range(MAX_PAGES):
+            body = self._request(
+                "coql",
+                {"select_query": f"{select_query} limit {PAGE_SIZE} offset {page * PAGE_SIZE}"},
+            )
+            rows += body.get("data") or []
+            if not (body.get("info") or {}).get("more_records"):
+                return rows
+        raise CRMError(f"More than {len(rows)} Zoho records match. Use a more specific search.")
 
     # --- CRMClient ---
 
@@ -131,63 +163,84 @@ class ZohoCRMClient(CRMClient):
         rows = self._query(
             "select First_Name, Last_Name, Email, Phone, Account_Name.Account_Name "
             f"from Contacts where ((First_Name like '%{word}%' or Last_Name like '%{word}%') "
-            f"or Account_Name.Account_Name like '%{company}%') limit {MAX_ROWS}"
+            f"or Account_Name.Account_Name like '%{company}%') order by id"
         )
         q = query.lower()
         contacts = [_person(r, "Account_Name.Account_Name") for r in rows]
         return [c for c in contacts if q in c.name.lower() or q in c.company.lower()]
 
-    def get_deal_status(self, company: str) -> Optional[Deal]:
-        """The most recently modified deal for the company."""
+    def find_deals(self, company: str) -> list[Deal]:
         fragment = _safe_fragment(company)
         if not fragment:
-            return None
+            return []
         rows = self._query(
             "select Deal_Name, Stage, Amount, Closing_Date, Account_Name.Account_Name "
             f"from Deals where Account_Name.Account_Name like '%{fragment}%' "
-            f"order by Modified_Time desc limit {MAX_ROWS}"
+            "order by Modified_Time desc"
         )
-        for r in rows:
-            account = r.get("Account_Name.Account_Name") or ""
-            if company.lower() in account.lower():
-                return Deal(
-                    id=r["id"],
-                    name=r.get("Deal_Name") or "",
-                    company=account,
-                    stage=r.get("Stage") or "",
-                    amount=r.get("Amount"),
-                    expected_close=r.get("Closing_Date"),
-                )
-        return None
+        return [
+            Deal(
+                id=r["id"],
+                name=r.get("Deal_Name") or "",
+                company=r.get("Account_Name.Account_Name") or "",
+                stage=r.get("Stage") or "",
+                amount=r.get("Amount"),
+                expected_close=r.get("Closing_Date"),
+            )
+            for r in rows
+            if company.lower() in (r.get("Account_Name.Account_Name") or "").lower()
+        ]
 
     def find_duplicate(self, name: str, email: str) -> Optional[Contact]:
-        domain = email.rpartition("@")[2]
-        if not re.fullmatch(r"[A-Za-z0-9.-]+", domain):
+        local, _, domain = email.rpartition("@")
+        domain = domain.lower()
+        if not re.fullmatch(r"[a-z0-9.-]+", domain):
             raise CRMError(f"Unsupported email domain: {domain}")
-        # Shared domains such as gmail.com can exceed one page of results, so
-        # narrow by the first letter of the last name.
+
+        if re.fullmatch(r"[A-Za-z0-9._+-]+", local):
+            same_email = f"Email in ('{email}', '{email.lower()}')"
+        else:  # e.g. an apostrophe, which cannot go in a query
+            same_email = f"Email like '%@{domain}'"
+        for person in self._people(same_email):
+            if person.email.lower() == email.lower():
+                return person
+
+        # Shared domains such as gmail.com have many people, so narrow by the
+        # first letter of the last name.
         initial = _safe_fragment(name.split()[-1])[:1]
+        for person in self._people(f"(Email like '%@{domain}' and Last_Name like '{initial}%')"):
+            if similar_names(person.name, name):
+                return person
+        return None
+
+    def _people(self, where: str) -> Iterator[Contact]:
+        """Matching contacts, then matching leads."""
         for module, company_field in (
             ("Contacts", "Account_Name.Account_Name"),
             ("Leads", "Company"),
         ):
-            rows = self._query(
-                f"select First_Name, Last_Name, Email, Phone, {company_field} from {module} "
-                f"where (Email like '%@{domain}' and Last_Name like '{initial}%') "
-                f"limit {MAX_ROWS}"
-            )
-            for r in rows:
-                person = _person(r, company_field)
-                if similar_names(person.name, name):
-                    return person
-        return None
+            for row in self._query(
+                f"select First_Name, Last_Name, Email, Phone, {company_field} "
+                f"from {module} where {where} order by id"
+            ):
+                yield _person(row, company_field)
 
     def create_lead(self, name: str, company: str, email: str) -> str:
         first, _, last = name.rpartition(" ")
         record = {"Last_Name": last, "Company": company, "Email": email}
         if first:
             record["First_Name"] = first
-        body = self._request("Leads", {"data": [record]})
+        body = self._request(
+            "Leads",
+            {
+                "data": [record],
+                # Zoho runs workflows and cadences on new records by default,
+                # which could email the lead. The user only approved the record.
+                "trigger": [],
+                "skip_feature_execution": [{"name": "cadences"}],
+            },
+            write=True,
+        )
         result = (body.get("data") or [{}])[0]
         if result.get("code") != "SUCCESS":
             raise CRMError(

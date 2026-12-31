@@ -68,4 +68,10 @@ class ClaudeClient:
             except (ValueError, KeyError, TypeError):
                 detail = resp.text[:200]
             raise ClaudeAPIError(f"Claude API error {resp.status_code}: {detail}")
-        return resp.json()
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise ClaudeAPIError("The Claude API returned an unreadable response") from exc
+        if not isinstance(body, dict) or not isinstance(body.get("content"), list):
+            raise ClaudeAPIError("The Claude API returned an unexpected response")
+        return body

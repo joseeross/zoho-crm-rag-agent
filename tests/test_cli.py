@@ -6,9 +6,10 @@ from unittest import mock
 import requests
 
 from agent.claude_client import ClaudeAPIError, ClaudeClient
-from agent.cli import run_live_turn, run_offline_turn
+from agent.cli import main, run_live_turn, run_offline_turn
 from agent.rag import Retriever
 from agent.tools import dispatch
+from crm.client import CRMWriteUnknown, MockCRMClient
 
 KNOWLEDGE_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "knowledge")
 
@@ -22,7 +23,10 @@ class FakeClient:
 
     def messages_create(self, **kwargs):
         self.calls.append(copy.deepcopy(kwargs))
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 def text(value):
@@ -65,6 +69,32 @@ class LiveTurnTests(unittest.TestCase):
         self.assertIn("declined", client.calls[1]["messages"][-1]["content"][0]["content"])
         self.assertEqual(dispatch("search_contacts", {"query": "Zed"})["contacts"], [])
 
+    def test_writes_survive_a_failed_turn(self):
+        lead = {"name": "Ivy Moss", "company": "Moss", "email": "ivy@moss.example"}
+        refusal = {"stop_reason": "refusal", "content": []}
+        for failure in (ClaudeAPIError("down"), refusal):
+            with self.subTest(failure=failure), mock.patch("agent.tools._crm", MockCRMClient()):
+                history = []
+                client = FakeClient(tool_use("create_lead", lead), failure, text("yes"))
+                reply = run_live_turn(client, self.retriever, "add Ivy", history)
+                self.assertIn("Created lead LEAD-", reply)
+                run_live_turn(client, self.retriever, "did it work?", history)
+                self.assertIn("Created lead LEAD-", client.calls[2]["messages"][1]["content"])
+
+    def test_unconfirmed_write_is_reported(self):
+        lead = {"name": "Ivy Moss", "company": "Moss", "email": "ivy@moss.example"}
+        crm = MockCRMClient()
+        crm.create_lead = mock.Mock(side_effect=CRMWriteUnknown("Timed out"))
+        with mock.patch("agent.tools._crm", crm):
+            client = FakeClient(tool_use("create_lead", lead), ClaudeAPIError("down"))
+            self.assertIn("not confirmed", run_live_turn(client, self.retriever, "add Ivy", []))
+
+    def test_failure_without_writes_leaves_history_untouched(self):
+        history = []
+        with self.assertRaises(ClaudeAPIError):
+            run_live_turn(FakeClient(ClaudeAPIError("down")), self.retriever, "hi", history)
+        self.assertEqual(history, [])
+
     def test_history_carries_over_and_system_prompt_is_stable(self):
         client = FakeClient(text("one"), text("two"))
         history = []
@@ -97,6 +127,33 @@ class ClaudeClientTests(unittest.TestCase):
         with mock.patch("requests.post", return_value=resp):
             with self.assertRaisesRegex(ClaudeAPIError, "model: not found"):
                 self.call()
+
+
+    def test_unreadable_success_response_is_wrapped(self):
+        for body in (b"<html>", b"[]", b"{}"):
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = body
+            with self.subTest(body=body), mock.patch("requests.post", return_value=resp):
+                with self.assertRaises(ClaudeAPIError):
+                    self.call()
+
+
+class MainTests(unittest.TestCase):
+    def test_sample_policies_are_not_used_with_a_real_crm(self):
+        zoho = {k: "x" for k in ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN")}
+        for env, loads in [({}, True), (zoho, False), ({**zoho, "KNOWLEDGE_DIR": KNOWLEDGE_DIR}, True)]:
+            env = {"ANTHROPIC_API_KEY": "k", **env}
+            with (
+                self.subTest(env=sorted(env)),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("builtins.input", side_effect=["refund policy?", EOFError]),
+                mock.patch("builtins.print"),
+                mock.patch("agent.cli.use_crm"),
+                mock.patch("agent.cli.run_live_turn", return_value="ok") as turn,
+            ):
+                self.assertIsNone(main())
+                self.assertEqual(turn.call_args.args[1] is not None, loads)
 
 
 class OfflineTurnTests(unittest.TestCase):

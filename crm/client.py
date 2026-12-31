@@ -37,6 +37,10 @@ class CRMError(RuntimeError):
     """A failed CRM call, with a message fit to show the user."""
 
 
+class CRMWriteUnknown(CRMError):
+    """A write whose outcome is unknown: it may have gone through."""
+
+
 def similar_names(a: str, b: str) -> bool:
     return difflib.SequenceMatcher(None, a.lower(), b.lower()).ratio() >= 0.85
 
@@ -49,12 +53,14 @@ class CRMClient(ABC):
         ...
 
     @abstractmethod
-    def get_deal_status(self, company: str) -> Optional[Deal]:
+    def find_deals(self, company: str) -> list[Deal]:
+        """Deals whose company name contains `company`, most recent first."""
         ...
 
     @abstractmethod
     def find_duplicate(self, name: str, email: str) -> Optional[Contact]:
-        """An existing contact with the same email domain and a similar name."""
+        """An existing contact with the same email or, failing that, with the
+        same email domain and a similar name."""
         ...
 
     @abstractmethod
@@ -84,14 +90,14 @@ class MockCRMClient(CRMClient):
             if q in c.name.lower() or q in c.company.lower()
         ]
 
-    def get_deal_status(self, company: str) -> Optional[Deal]:
+    def find_deals(self, company: str) -> list[Deal]:
         q = company.lower()
-        for d in self._deals:
-            if q in d.company.lower():
-                return d
-        return None
+        return [d for d in self._deals if q in d.company.lower()]
 
     def find_duplicate(self, name: str, email: str) -> Optional[Contact]:
+        for c in self._contacts:
+            if c.email.lower() == email.lower():
+                return c
         domain = email.rpartition("@")[2].lower()
         for c in self._contacts:
             same_domain = c.email.rpartition("@")[2].lower() == domain

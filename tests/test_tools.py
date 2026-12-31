@@ -1,13 +1,15 @@
 import unittest
+from unittest import mock
 
 from agent.tools import dispatch
+from crm.client import Deal
 
 
 class ToolDispatchTests(unittest.TestCase):
     def test_get_deal_status_found(self):
         result = dispatch("get_deal_status", {"company": "Acme"})
         self.assertTrue(result["found"])
-        self.assertEqual(result["deal"]["company"], "Acme Corp")
+        self.assertEqual(result["deals"][0]["company"], "Acme Corp")
 
     def test_get_deal_status_not_found(self):
         result = dispatch("get_deal_status", {"company": "Nonexistent Inc"})
@@ -36,9 +38,41 @@ class ToolDispatchTests(unittest.TestCase):
         self.assertFalse(result["created"])
         self.assertEqual(result["existing_contact"]["id"], "C-1")
 
+    def test_same_email_with_another_name_is_a_duplicate(self):
+        result = dispatch(
+            "create_lead",
+            {"name": "Bob Jones", "company": "Acme Corp", "email": "MARIA@acmecorp.example"},
+        )
+        self.assertEqual(
+            result["existing_contact"],
+            {"id": "C-1", "name": "Maria Delgado", "company": "Acme Corp"},
+        )
+
+    def test_contact_details_are_only_returned_on_request(self):
+        plain = dispatch("search_contacts", {"query": "Tom"})["contacts"][0]
+        self.assertEqual(set(plain), {"name", "company"})
+        full = dispatch("search_contacts", {"query": "Tom", "fields": ["email"]})["contacts"][0]
+        self.assertEqual(full["email"], "tom@blueharbor.example")
+
+    def test_company_matching(self):
+        def deal(company):
+            return Deal("1", "D", company, "Proposal", 1.0, None)
+
+        for found, expected in [
+            (["Acme Bakery", "Acme", "Acme"], {"found": True, "total": 2}),
+            (["Acme Bakery", "Acme Corp"], {"ambiguous": True, "matching_companies": ["Acme Bakery", "Acme Corp"]}),
+            (["Acme Corp"], {"found": True, "total": 1}),
+        ]:
+            with self.subTest(found=found):
+                crm = mock.Mock(find_deals=lambda _: [deal(c) for c in found])
+                with mock.patch("agent.tools._crm", crm):
+                    result = dispatch("get_deal_status", {"company": "acme"})
+                self.assertEqual({k: result.get(k) for k in expected}, expected)
+
     def test_invalid_input_is_rejected(self):
         for name, tool_input in [
             ("get_deal_status", {"company": ""}),
+            ("search_contacts", {"query": "Tom", "fields": ["id"]}),
             ("create_lead", {"name": "A", "company": "B", "email": "nope"}),
             ("create_lead", {"name": "A", "email": "a@b.example"}),
         ]:

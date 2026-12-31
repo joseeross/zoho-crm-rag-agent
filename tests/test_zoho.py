@@ -5,8 +5,8 @@ from unittest import mock
 
 import requests
 
-from crm.client import CRMError, MockCRMClient, create_crm_client
-from crm.zoho import ZohoCRMClient, _safe_fragment
+from crm.client import CRMError, CRMWriteUnknown, MockCRMClient, create_crm_client
+from crm.zoho import MAX_PAGES, ZohoCRMClient, _safe_fragment
 
 TOKEN = {"access_token": "tok", "api_domain": "https://www.zohoapis.com", "expires_in": 3600}
 ENV = {"ZOHO_CLIENT_ID": "id", "ZOHO_CLIENT_SECRET": "sec", "ZOHO_REFRESH_TOKEN": "ref"}
@@ -38,13 +38,13 @@ class ZohoClientTests(unittest.TestCase):
             "Closing_Date": "2027-01-31", "Account_Name.Account_Name": "Acme Corp",
         }
         self.replies(response(TOKEN), response({"data": [row]}), response(None, 204))
-        self.assertEqual(self.client.get_deal_status("acme").stage, "Proposal")
-        self.assertIsNone(self.client.get_deal_status("nobody"))
+        self.assertEqual(self.client.find_deals("acme")[0].stage, "Proposal")
+        self.assertEqual(self.client.find_deals("nobody"), [])
         self.assertEqual(self.http.call_count, 3)  # token is reused
 
     def test_credentials_are_not_in_the_url(self):
         self.replies(response(TOKEN), response(None, 204))
-        self.client.get_deal_status("acme")
+        self.client.find_deals("acme")
         self.assertNotIn("sec", self.http.call_args_list[0].args[1])
 
     def test_full_name_and_apostrophe_are_matched_locally(self):
@@ -59,13 +59,39 @@ class ZohoClientTests(unittest.TestCase):
     def test_user_text_cannot_break_out_of_the_query(self):
         self.assertEqual(_safe_fragment("x' or Stage is not null)"), "or Stage is not null")
         self.replies(response(TOKEN), response(None, 204))
-        self.client.get_deal_status("x' or 'a'='a")
+        self.client.find_deals("x' or 'a'='a")
         self.assertEqual(self.sent(1)["select_query"].count("'"), 2)
 
-    def test_duplicate_check_covers_leads(self):
+    def test_all_pages_are_read(self):
+        def page(n, more):
+            row = {"id": str(n), "Last_Name": "Ruiz"}
+            return response({"data": [row], "info": {"more_records": more}})
+
+        self.replies(response(TOKEN), page(1, True), page(2, False))
+        self.assertEqual([c.id for c in self.client.search_contacts("ruiz")], ["1", "2"])
+        self.assertTrue(self.sent(2)["select_query"].endswith("limit 200 offset 200"))
+
+        self.replies(*[page(n, True) for n in range(MAX_PAGES)])
+        with self.assertRaisesRegex(CRMError, "more specific"):
+            self.client.search_contacts("ruiz")
+
+    def test_duplicate_check(self):
         lead = {"id": "7", "First_Name": "Ana", "Last_Name": "Ruiz", "Email": "ana@x.example", "Company": "X"}
-        self.replies(response(TOKEN), response(None, 204), response({"data": [lead]}))
-        self.assertEqual(self.client.find_duplicate("ana ruiz", "sales@x.example").id, "7")
+        none, hit = response(None, 204), response({"data": [lead]})
+        for name, email, replies in [
+            ("Bob Jones", "ANA@X.example", [none, hit]),  # same email, found in Leads
+            ("ana ruiz", "sales@x.example", [none, none, none, hit]),  # similar name
+        ]:
+            with self.subTest(name=name):
+                self.client = ZohoCRMClient("id", "sec", "ref")
+                self.replies(response(TOKEN), *replies)
+                self.assertEqual(self.client.find_duplicate(name, email).id, "7")
+
+    def test_email_with_apostrophe_stays_out_of_the_query(self):
+        row = {"id": "3", "Last_Name": "O'Brien", "Email": "o'brien@x.example"}
+        self.replies(response(TOKEN), response({"data": [row]}))
+        self.assertEqual(self.client.find_duplicate("Al Zed", "o'brien@x.example").id, "3")
+        self.assertNotIn("brien", self.sent(1)["select_query"])
 
     def test_create_lead(self):
         ok = {"data": [{"code": "SUCCESS", "details": {"id": "55"}, "status": "success"}]}
@@ -73,6 +99,18 @@ class ZohoClientTests(unittest.TestCase):
         self.assertEqual(self.client.create_lead("Ana Maria Ruiz", "X", "ana@x.example"), "55")
         record = self.sent(1)["data"][0]
         self.assertEqual((record["First_Name"], record["Last_Name"]), ("Ana Maria", "Ruiz"))
+        self.assertEqual(self.sent(1)["trigger"], [])
+        self.assertEqual(self.sent(1)["skip_feature_execution"], [{"name": "cadences"}])
+
+    def test_unclear_write_outcome_is_flagged(self):
+        for reply in (requests.ReadTimeout(), response({"code": "INTERNAL_ERROR"}, 500)):
+            with self.subTest(reply=reply):
+                self.client = ZohoCRMClient("id", "sec", "ref")
+                self.replies(response(TOKEN), reply)
+                with self.assertRaisesRegex(CRMWriteUnknown, "may have been created"):
+                    self.client.create_lead("Ana", "X", "ana@x.example")
+                self.assertEqual(self.http.call_count, 2)  # never retried
+                self.http.reset_mock()
 
     def test_rejected_lead_raises(self):
         bad = {"data": [{"code": "DUPLICATE_DATA", "message": "duplicate data", "status": "error"}]}
@@ -83,7 +121,7 @@ class ZohoClientTests(unittest.TestCase):
     def test_expired_token_is_refreshed_once(self):
         expired = response({"code": "INVALID_TOKEN", "message": "invalid"}, 401)
         self.replies(response(TOKEN), expired, response(TOKEN), response(None, 204))
-        self.assertIsNone(self.client.get_deal_status("acme"))
+        self.assertEqual(self.client.find_deals("acme"), [])
 
     def test_failures_are_reported(self):
         denied = response({"code": "OAUTH_SCOPE_MISMATCH", "message": "scope"}, 401)
@@ -96,7 +134,7 @@ class ZohoClientTests(unittest.TestCase):
                 self.client = ZohoCRMClient("id", "sec", "ref")
                 self.replies(*replies)
                 with self.assertRaisesRegex(CRMError, message):
-                    self.client.get_deal_status("acme")
+                    self.client.find_deals("acme")
 
 
 class ClientSelectionTests(unittest.TestCase):
