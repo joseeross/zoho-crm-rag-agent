@@ -4,13 +4,13 @@
 REST API (https://www.zohoapis.com/crm/v7/) authenticated with an
 OAuth 2.0 access token that's refreshed from a stored refresh token. It is
 not wired up to a real org here (this is a self-directed demo, not a client
-deliverable) — but the method signatures, pagination, and error handling
-below are what the real client implements, so swapping `MockCRMClient` for
-`ZohoCRMClient` in `agent/tools.py` is a one-line change once real
-credentials exist.
+deliverable): its methods are stubs that raise NotImplementedError. Once they
+are implemented, swapping `MockCRMClient` for `ZohoCRMClient` in
+`agent/tools.py` is a one-line change.
 """
 from __future__ import annotations
 
+import difflib
 import json
 import os
 from abc import ABC, abstractmethod
@@ -49,13 +49,18 @@ class CRMClient(ABC):
         ...
 
     @abstractmethod
+    def find_duplicate(self, name: str, email: str) -> Optional[Contact]:
+        """An existing contact with the same email domain and a similar name."""
+        ...
+
+    @abstractmethod
     def create_lead(self, name: str, company: str, email: str) -> str:
         """Returns the new lead's ID."""
         ...
 
 
 class ZohoCRMClient(CRMClient):
-    """Real Zoho CRM v7 REST client (not connected in this demo).
+    """Stub for a Zoho CRM v7 REST client (not implemented in this demo).
 
     A working implementation needs:
       - ZOHO_CLIENT_ID / ZOHO_CLIENT_SECRET / ZOHO_REFRESH_TOKEN env vars
@@ -65,8 +70,8 @@ class ZohoCRMClient(CRMClient):
         with the `criteria` query param for search, and standard
         pagination via `page` / `per_page`
 
-    Raises NotImplementedError here since this repo ships no live
-    credentials — see MockCRMClient for the runnable demo path.
+    Every method raises NotImplementedError — see MockCRMClient for the
+    runnable demo path.
     """
 
     def __init__(self) -> None:
@@ -76,18 +81,22 @@ class ZohoCRMClient(CRMClient):
 
     def search_contacts(self, query: str) -> list[Contact]:
         raise NotImplementedError(
-            "ZohoCRMClient requires live Zoho OAuth credentials. "
-            "Use MockCRMClient for the offline demo."
+            "ZohoCRMClient is a stub. Use MockCRMClient for the demo."
         )
 
     def get_deal_status(self, company: str) -> Optional[Deal]:
         raise NotImplementedError(
-            "ZohoCRMClient requires live Zoho OAuth credentials."
+            "ZohoCRMClient is a stub. Use MockCRMClient for the demo."
+        )
+
+    def find_duplicate(self, name: str, email: str) -> Optional[Contact]:
+        raise NotImplementedError(
+            "ZohoCRMClient is a stub. Use MockCRMClient for the demo."
         )
 
     def create_lead(self, name: str, company: str, email: str) -> str:
         raise NotImplementedError(
-            "ZohoCRMClient requires live Zoho OAuth credentials."
+            "ZohoCRMClient is a stub. Use MockCRMClient for the demo."
         )
 
 
@@ -117,6 +126,15 @@ class MockCRMClient(CRMClient):
         for d in self._deals:
             if q in d.company.lower():
                 return d
+        return None
+
+    def find_duplicate(self, name: str, email: str) -> Optional[Contact]:
+        domain = email.rpartition("@")[2].lower()
+        for c in self._contacts:
+            same_domain = c.email.rpartition("@")[2].lower() == domain
+            similarity = difflib.SequenceMatcher(None, c.name.lower(), name.lower()).ratio()
+            if same_domain and similarity >= 0.85:
+                return c
         return None
 
     def create_lead(self, name: str, company: str, email: str) -> str:

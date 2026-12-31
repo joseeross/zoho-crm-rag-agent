@@ -13,41 +13,49 @@ definitions).
 - **RAG over CRM knowledge**: a TF-IDF retriever (`scikit-learn`) pulls the
   most relevant policy/FAQ snippets into context before Claude answers, so
   responses are grounded instead of guessed.
-- **A real, swappable CRM client boundary**: `crm/client.py` defines the
-  interface a live Zoho CRM integration would implement
-  (`ZohoCRMClient`, using Zoho's REST API + OAuth refresh-token flow). This
-  repo ships with `MockCRMClient`, seeded with sample data, so the whole
-  thing runs end-to-end with no credentials. Swapping in the real client is
-  a one-line change (see `agent/tools.py`).
+- **A swappable CRM client boundary**: `crm/client.py` defines the
+  `CRMClient` interface the agent codes against. This repo ships with
+  `MockCRMClient`, seeded with sample data, so the whole thing runs
+  end-to-end with no credentials. `ZohoCRMClient` is a documented stub: it
+  describes the REST + OAuth calls needed but does not implement them.
+- **Safe tool dispatch**: tool input is validated, bad calls go back to
+  Claude as errors it can correct, and leads that match an existing contact
+  are not recreated.
 
 ## Why it's mocked, not "live"
 
 This is a self-directed portfolio build, not a client deliverable — there's
-no live Zoho org to connect it to. The mock client implements the exact
-method signatures a real one would (see `crm/client.py` docstrings), so the
-integration point is real even though the data behind it is sample data.
+no live Zoho org to connect it to. Going live means implementing the
+`ZohoCRMClient` methods, then swapping the client in `agent/tools.py`.
 
 ## Run it
 
 ```bash
 pip install -r requirements.txt
-export ANTHROPIC_API_KEY=sk-...   # optional — falls back to a offline
-                                    # retrieval-only demo mode without it
+export ANTHROPIC_API_KEY=sk-...   # optional: without it, runs an offline
+                                  # demo mode with no Claude calls
 python -m agent.cli
 ```
+
+Uses `claude-sonnet-5-6` by default; set `ANTHROPIC_MODEL` to override.
 
 Example session (offline demo mode, no API key):
 
 ```
 > what's the status of the Acme Corp deal?
-[tool call] get_deal_status(company="Acme Corp")
-Acme Corp — "Website Redesign" deal is in stage "Negotiation",
-$18,400, expected close 2026-10-15.
+Acme Corp — "Website Redesign" deal is in stage "Negotiation", $18,400, expected close 2026-10-15.
 
 > what's our refund policy on annual contracts?
-[retrieved: policy_refunds.md, score=0.71]
-Annual contracts are refundable pro-rata within the first 30 days;
-after that, refunds are handled case-by-case by the account owner.
+[retrieved: policy_refunds.md, score=0.47]
+Annual contracts are refundable pro-rata within the first 30 days of the
+contract start date. After the 30-day window, refunds are handled
+case-by-case by the account owner and require manager approval.
+
+Monthly contracts are non-refundable for the current billing period but can
+be cancelled at any time to stop future charges.
+
+Enterprise contracts follow the terms in the signed order form, which take
+precedence over this default policy.
 ```
 
 ## Layout
@@ -59,11 +67,12 @@ agent/
   tools.py        tool schemas + dispatch to the CRM client
   rag.py          TF-IDF retriever over data/knowledge/
 crm/
-  client.py       ZohoCRMClient interface + MockCRMClient implementation
+  client.py       CRMClient interface, MockCRMClient, ZohoCRMClient stub
 data/
   knowledge/      CRM policy/FAQ documents used for retrieval
   seed_crm.json   sample contacts/deals for the mock client
 tests/
+  test_cli.py     live loop (faked API), API errors, offline mode
   test_rag.py     retrieval correctness
   test_tools.py   tool dispatch + mock CRM behavior
 ```

@@ -28,6 +28,23 @@ class ToolDispatchTests(unittest.TestCase):
         found = dispatch("search_contacts", {"query": "New Co"})
         self.assertTrue(any(c["name"] == "New Person" for c in found["contacts"]))
 
+    def test_duplicate_lead_is_not_recreated(self):
+        result = dispatch(
+            "create_lead",
+            {"name": "maria delgado", "company": "Acme Corp", "email": "sales@acmecorp.example"},
+        )
+        self.assertFalse(result["created"])
+        self.assertEqual(result["existing_contact"]["id"], "C-1")
+
+    def test_invalid_input_is_rejected(self):
+        for name, tool_input in [
+            ("get_deal_status", {"company": ""}),
+            ("create_lead", {"name": "A", "company": "B", "email": "nope"}),
+            ("create_lead", {"name": "A", "email": "a@b.example"}),
+        ]:
+            with self.subTest(tool_input=tool_input), self.assertRaises(ValueError):
+                dispatch(name, tool_input)
+
 
 if __name__ == "__main__":
     unittest.main()

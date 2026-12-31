@@ -13,12 +13,17 @@ from typing import Any
 import requests
 
 API_URL = "https://api.anthropic.com/v1/messages"
-MODEL = "claude-sonnet-4-5"
+DEFAULT_MODEL = "claude-sonnet-5-6"
+
+
+class ClaudeAPIError(RuntimeError):
+    """A failed API call, with a message fit to show the user."""
 
 
 class ClaudeClient:
     def __init__(self, api_key: str | None = None):
         self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
+        self.model = os.environ.get("ANTHROPIC_MODEL") or DEFAULT_MODEL
 
     @property
     def available(self) -> bool:
@@ -29,26 +34,38 @@ class ClaudeClient:
         messages: list[dict[str, Any]],
         system: str,
         tools: list[dict[str, Any]],
-        max_tokens: int = 1024,
+        max_tokens: int = 8192,
     ) -> dict[str, Any]:
         if not self.api_key:
             raise RuntimeError("ANTHROPIC_API_KEY not set")
 
-        resp = requests.post(
-            API_URL,
-            headers={
-                "x-api-key": self.api_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            json={
-                "model": MODEL,
-                "max_tokens": max_tokens,
-                "system": system,
-                "messages": messages,
-                "tools": tools,
-            },
-            timeout=30,
-        )
-        resp.raise_for_status()
+        try:
+            resp = requests.post(
+                API_URL,
+                headers={
+                    "x-api-key": self.api_key,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                },
+                json={
+                    "model": self.model,
+                    # Thinking is always on for this model and counts toward
+                    # max_tokens, so leave headroom and keep effort low.
+                    "max_tokens": max_tokens,
+                    "output_config": {"effort": "low"},
+                    "system": system,
+                    "messages": messages,
+                    "tools": tools,
+                },
+                timeout=120,
+            )
+        except requests.RequestException as exc:
+            raise ClaudeAPIError(f"Could not reach the Claude API: {exc}") from exc
+
+        if not resp.ok:
+            try:
+                detail = resp.json()["error"]["message"]
+            except (ValueError, KeyError, TypeError):
+                detail = resp.text[:200]
+            raise ClaudeAPIError(f"Claude API error {resp.status_code}: {detail}")
         return resp.json()
